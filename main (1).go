@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -22,10 +23,32 @@ import (
 )
 
 const (
-	addr      = "127.0.0.1:38073"
-	cacheFile = "mapa.json"
-	maxSize   = 20 << 20
+	addr          = "127.0.0.1:38073"
+	cacheFile     = "mapa.json"
+	maxSize       = 20 << 20
+	maxConcurrent = 6 // envios em paralelo (rápido)
 )
+
+var (
+	cfg       Config
+	cacheMu   sync.RWMutex
+	cache     = map[string]string{}
+	keyLocks  sync.Map
+	logMu     sync.Mutex
+	logLines  []string
+	logMax    = 400
+	startTime = time.Now()
+	client    = &http.Client{
+		Timeout: 60 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	rbxRe = regexp.MustCompile(`rbxassetid://(\d+)`)
+	urlRe = regexp.MustCompile(`roblox\.com/asset/\?id=(\d+)`)
+)
+
+var errSkipped = errors.New("ignorado: não é áudio (3) nem animação (24)")
 
 type Config struct {
 	Cookie      string `json:"cookie"`
@@ -43,22 +66,6 @@ type Info struct {
 		TargetID int64  `json:"targetId"`
 	} `json:"creator"`
 }
-
-var (
-	cfg       Config
-	mu        sync.Mutex
-	cache     = map[string]string{}
-	logMu     sync.Mutex
-	logLines  []string
-	logMax    = 400
-	startTime = time.Now()
-	client    = &http.Client{
-		Timeout: 60 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-)
 
 func appendLog(line string) {
 	logMu.Lock()
@@ -237,15 +244,41 @@ func upload(in Info, file []byte) (string, error) {
 	return "", fmt.Errorf("envio sem confirmação (%s): confira no Creator Hub", op.Path)
 }
 
-func reupload(id string) (string, error) {
-	mu.Lock()
-	defer mu.Unlock()
+func saveCache() {
+	cacheMu.RLock()
+	data, _ := json.MarshalIndent(cache, "", "  ")
+	cacheMu.RUnlock()
+	if err := os.WriteFile(cachePath(), data, 0600); err != nil {
+		log.Println("não salvou o mapa:", err)
+	}
+}
+
+func reuploadFiltered(id string, onlyAudioAnim bool) (string, error) {
+	cacheMu.RLock()
 	if n, ok := cache[id]; ok {
+		cacheMu.RUnlock()
 		return n, nil
 	}
+	cacheMu.RUnlock()
+
+	lockIface, _ := keyLocks.LoadOrStore(id, &sync.Mutex{})
+	idMu := lockIface.(*sync.Mutex)
+	idMu.Lock()
+	defer idMu.Unlock()
+
+	cacheMu.RLock()
+	if n, ok := cache[id]; ok {
+		cacheMu.RUnlock()
+		return n, nil
+	}
+	cacheMu.RUnlock()
+
 	in, err := info(id)
 	if err != nil {
 		return "", err
+	}
+	if onlyAudioAnim && in.TypeID != 3 && in.TypeID != 24 {
+		return "", errSkipped
 	}
 	file, err := download(id)
 	if err != nil {
@@ -255,13 +288,81 @@ func reupload(id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	cacheMu.Lock()
 	cache[id] = newID
-	data, _ := json.MarshalIndent(cache, "", "  ")
-	if err := os.WriteFile(cachePath(), data, 0600); err != nil {
-		log.Println("não salvou o mapa:", err)
-	}
+	cacheMu.Unlock()
+	saveCache()
 	log.Printf("%s -> %s (%s)", id, newID, in.Name)
 	return newID, nil
+}
+
+func extractIDs(text string) []string {
+	set := map[string]bool{}
+	for _, m := range rbxRe.FindAllStringSubmatch(text, -1) {
+		set[m[1]] = true
+	}
+	for _, m := range urlRe.FindAllStringSubmatch(text, -1) {
+		set[m[1]] = true
+	}
+	out := make([]string, 0, len(set))
+	for id := range set {
+		out = append(out, id)
+	}
+	return out
+}
+
+func replaceIDsText(text string, m map[string]string) string {
+	text = rbxRe.ReplaceAllStringFunc(text, func(match string) string {
+		id := strings.TrimPrefix(match, "rbxassetid://")
+		if n, ok := m[id]; ok {
+			return "rbxassetid://" + n
+		}
+		return match
+	})
+	text = urlRe.ReplaceAllStringFunc(text, func(match string) string {
+		idx := strings.LastIndex(match, "=")
+		if idx >= 0 {
+			id := match[idx+1:]
+			if n, ok := m[id]; ok {
+				return match[:idx+1] + n
+			}
+		}
+		return match
+	})
+	return text
+}
+
+func batchReupload(ids []string, onlyAudioAnim bool) (map[string]string, map[string]string, map[string]string) {
+	resMap := map[string]string{}
+	skipped := map[string]string{}
+	errs := map[string]string{}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, maxConcurrent)
+	var resMu sync.Mutex
+
+	for _, id := range ids {
+		if _, err := strconv.ParseUint(id, 10, 64); err != nil {
+			continue
+		}
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			newID, err := reuploadFiltered(id, onlyAudioAnim)
+			resMu.Lock()
+			defer resMu.Unlock()
+			if errors.Is(err, errSkipped) {
+				skipped[id] = err.Error()
+			} else if err != nil {
+				errs[id] = err.Error()
+			} else if newID != "" {
+				resMap[id] = newID
+			}
+		}(id)
+	}
+	wg.Wait()
+	return resMap, skipped, errs
 }
 
 func exeDir() string {
@@ -306,8 +407,6 @@ func tokenOK(r *http.Request) bool {
 	return r.Header.Get("X-Token") == cfg.Token
 }
 
-// ===== endpoints =====
-
 func handleIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Write([]byte(indexHTML))
@@ -323,7 +422,7 @@ func handleReupload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "id inválido", http.StatusBadRequest)
 		return
 	}
-	newID, err := reupload(id)
+	newID, err := reuploadFiltered(id, false)
 	res := map[string]string{"newId": newID}
 	if err != nil {
 		log.Println(id, err)
@@ -332,34 +431,55 @@ func handleReupload(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(res)
 }
 
-func handleAPIReupload(w http.ResponseWriter, r *http.Request) {
+func handleBatch(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" || !tokenOK(r) {
 		http.Error(w, "negado", http.StatusForbidden)
 		return
 	}
-	var req struct{ ID string `json:"id"` }
+	var req struct {
+		IDs           []string `json:"ids"`
+		Text          string   `json:"text"`
+		OnlyAudioAnim *bool    `json:"onlyAudioAnim"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "json inválido", http.StatusBadRequest)
 		return
 	}
+	onlyAA := true
+	if req.OnlyAudioAnim != nil {
+		onlyAA = *req.OnlyAudioAnim
+	}
+	ids := req.IDs
+	if len(ids) == 0 && req.Text != "" {
+		ids = extractIDs(req.Text)
+	}
+	dedup := map[string]bool{}
+	var finalIDs []string
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id != "" && !dedup[id] {
+			dedup[id] = true
+			finalIDs = append(finalIDs, id)
+		}
+	}
+	resMap, skipped, errs := batchReupload(finalIDs, onlyAA)
+	out := map[string]any{
+		"total":   len(finalIDs),
+		"map":     resMap,
+		"skipped": skipped,
+		"errors":  errs,
+	}
+	if req.Text != "" {
+		out["replacedText"] = replaceIDsText(req.Text, resMap)
+	}
 	w.Header().Set("Content-Type", "application/json")
-	if _, err := strconv.ParseUint(req.ID, 10, 64); err != nil {
-		json.NewEncoder(w).Encode(map[string]string{"error": "id inválido"})
-		return
-	}
-	newID, err := reupload(req.ID)
-	if err != nil {
-		log.Println(req.ID, err)
-		json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
-		return
-	}
-	json.NewEncoder(w).Encode(map[string]string{"newId": newID})
+	json.NewEncoder(w).Encode(out)
 }
 
 func handleHealth(w http.ResponseWriter, r *http.Request) {
-	mu.Lock()
+	cacheMu.RLock()
 	cached := len(cache)
-	mu.Unlock()
+	cacheMu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
 		"ok":          true,
@@ -372,10 +492,10 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func handleLogs(w http.ResponseWriter, r *http.Request) {
 	logMu.Lock()
-	copy := append([]string(nil), logLines...)
+	copyLines := append([]string(nil), logLines...)
 	logMu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"lines": copy})
+	json.NewEncoder(w).Encode(map[string]any{"lines": copyLines})
 }
 
 func main() {
@@ -388,7 +508,7 @@ func main() {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			fmt.Fprintf(w, "<html><body style='font-family:sans-serif;background:#111;color:#eee;padding:40px'>")
 			fmt.Fprintf(w, "<h1>Configuração ausente</h1>")
-			fmt.Fprintf(w, "<p>Crie <code>config.json</code> na mesma pasta do executável com: <code>cookie</code>, <code>apiKey</code>, <code>creatorType</code>, <code>creatorId</code>, <code>token</code>.</p>")
+			fmt.Fprintf(w, "<p>Crie <code>config.json</code> na mesma pasta do executável.</p>")
 			fmt.Fprintf(w, "</body></html>")
 		})
 		go openBrowser("http://" + addr)
@@ -411,7 +531,7 @@ func main() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", handleIndex)
 	mux.HandleFunc("/reupload", handleReupload)
-	mux.HandleFunc("/api/reupload", handleAPIReupload)
+	mux.HandleFunc("/api/batch", handleBatch)
 	mux.HandleFunc("/api/health", handleHealth)
 	mux.HandleFunc("/api/logs", handleLogs)
 
@@ -436,12 +556,12 @@ header h1{font-size:18px;margin:0}
 .badge{font-size:12px;padding:2px 8px;border-radius:999px;background:#333;color:var(--muted)}
 .badge.ok{background:rgba(76,175,80,.15);color:var(--ok)}
 .badge.err{background:rgba(229,57,53,.15);color:var(--err)}
-main{padding:20px;max-width:900px;margin:0 auto;display:grid;gap:20px}
+main{padding:20px;max-width:920px;margin:0 auto;display:grid;gap:20px}
 section{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:16px}
 section h2{font-size:14px;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:0 0 12px}
 label{display:block;font-size:13px;color:var(--muted);margin-bottom:4px}
 input,textarea{width:100%;background:#0c0c0e;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:8px 10px;font:inherit;font-size:14px}
-input:focus,textarea:focus{outline:2px solid var(--accent);outline-offset:-1px;border-color:var(--accent)}
+textarea{font-family:ui-monospace,Menlo,Consolas,monospace}
 button{background:var(--accent);color:#fff;border:0;border-radius:6px;padding:9px 16px;font:inherit;font-weight:600;cursor:pointer}
 button:disabled{opacity:.5;cursor:not-allowed}
 button.ghost{background:#2a2a30}
@@ -453,9 +573,9 @@ th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--border)}
 th{color:var(--muted);font-weight:600}
 td.ok{color:var(--ok)}
 td.err{color:var(--err);font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px}
-pre{margin:0;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;color:#bbb;max-height:260px;overflow:auto;white-space:pre-wrap;word-break:break-word}
+pre{margin:0;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;color:#bbb;max-height:220px;overflow:auto;white-space:pre-wrap;word-break:break-word}
 .hint{font-size:12px;color:var(--muted);margin-top:6px}
-.actions{display:flex;gap:8px;margin-top:12px}
+.actions{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
 </style>
 </head>
 <body>
@@ -473,36 +593,34 @@ pre{margin:0;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;co
 </div>
 <button id="saveToken" class="ghost">Salvar</button>
 </div>
-<div class="hint">Fica salvo no navegador (localStorage). Use o mesmo valor do campo "token" do config.json.</div>
 </section>
+
 <section>
-<h2>Reupload individual</h2>
-<div class="row">
-<div>
-<label for="assetId">ID do asset</label>
-<input id="assetId" type="text" inputmode="numeric" placeholder="123456789">
-</div>
-<button id="sendOne">Reupload</button>
-</div>
-</section>
-<section>
-<h2>Lote</h2>
-<label for="batch">IDs (um por linha)</label>
-<textarea id="batch" rows="5" placeholder="123456&#10;789012&#10;345678"></textarea>
+<h2>Auto-Scan do Jogo Inteiro (Áudio e Animação)</h2>
+<label for="placeFile">1. Selecione o arquivo do jogo salvo em XML (.rbxlx) — opcional</label>
+<input id="placeFile" type="file" accept=".rbxlx,.txt,.lua,.luau">
+<label for="autoText" style="margin-top:10px">2. Ou cole scripts / IDs aqui</label>
+<textarea id="autoText" rows="6" placeholder="Cole scripts, XML do .rbxlx ou IDs..."></textarea>
 <div class="actions">
-<button id="sendBatch">Enviar lote</button>
-<button id="clearBatch" class="ghost">Limpar</button>
+<label style="display:flex;align-items:center;gap:6px;margin:0;color:var(--text)">
+<input id="onlyAA" type="checkbox" checked style="width:auto"> Só Áudio (3) e Animação (24)
+</label>
+<button id="autoBtn">Escanear e Reuploadar Tudo</button>
+<button id="downloadBtn" class="ghost" style="display:none">Baixar arquivo atualizado</button>
 </div>
+<div class="hint">O programa extrai todos os rbxassetid://, verifica em paralelo e reuploada só áudio/animação. Se você enviou um .rbxlx, ele devolve o arquivo com os IDs trocados.</div>
 </section>
+
 <section>
 <h2>Resultados</h2>
 <table>
-<thead><tr><th>ID</th><th>Status</th><th>Novo ID / Erro</th></tr></thead>
+<thead><tr><th>ID</th><th>Status</th><th>Detalhe</th></tr></thead>
 <tbody id="results"><tr><td colspan="3" style="color:var(--muted)">Nenhum envio ainda.</td></tr></tbody>
 </table>
 </section>
+
 <section>
-<h2>Logs do servidor</h2>
+<h2>Logs</h2>
 <pre id="logs">(vazio)</pre>
 </section>
 </main>
@@ -512,65 +630,71 @@ var tokenInput=document.getElementById('token');
 var statusEl=document.getElementById('status');
 var resultsTbody=document.getElementById('results');
 var logsEl=document.getElementById('logs');
-var assetInput=document.getElementById('assetId');
-var batchArea=document.getElementById('batch');
-var sendOneBtn=document.getElementById('sendOne');
-var sendBatchBtn=document.getElementById('sendBatch');
+var placeFile=document.getElementById('placeFile');
+var autoText=document.getElementById('autoText');
+var autoBtn=document.getElementById('autoBtn');
+var downloadBtn=document.getElementById('downloadBtn');
 var emptyRow=true;
+var replacedBlob=null;
 tokenInput.value=localStorage.getItem('reuploader_token')||'';
 document.getElementById('saveToken').onclick=function(){
 localStorage.setItem('reuploader_token',tokenInput.value.trim());
-flash('Token salvo.');
+statusEl.textContent='Token salvo.';statusEl.className='badge';
+setTimeout(refreshStatus,1500);
 };
-function flash(msg){statusEl.textContent=msg;statusEl.className='badge';setTimeout(refreshStatus,1500);}
 function getToken(){return tokenInput.value.trim();}
-function api(method,path,body){
-var headers={'X-Token':getToken()};
-if(body!==undefined)headers['Content-Type']='application/json';
-return fetch(path,{method:method,headers:headers,body:body?JSON.stringify(body):undefined})
-.then(function(r){return r.text().then(function(t){
-var data;try{data=JSON.parse(t);}catch(e){data={raw:t};}
-return{ok:r.ok,status:r.status,data:data};
-});});
+function api(path,body){
+return fetch(path,{method:'POST',headers:{'X-Token':getToken(),'Content-Type':'application/json'},body:JSON.stringify(body)})
+.then(function(r){return r.json().then(function(d){return{ok:r.ok,status:r.status,data:d};});});
 }
 function refreshStatus(){
 fetch('/api/health').then(function(r){return r.json();}).then(function(d){
 statusEl.textContent=d.ok?'servidor online':'servidor com problema';
 statusEl.className='badge '+(d.ok?'ok':'err');
-}).catch(function(){
-statusEl.textContent='servidor offline';
-statusEl.className='badge err';
-});
+}).catch(function(){statusEl.textContent='servidor offline';statusEl.className='badge err';});
 }
 function addRow(id,ok,detail){
 if(emptyRow){resultsTbody.innerHTML='';emptyRow=false;}
 var tr=document.createElement('tr');
-var tdId=document.createElement('td');tdId.textContent=id;
-var tdSt=document.createElement('td');tdSt.textContent=ok?'ok':'erro';tdSt.className=ok?'ok':'err';
-var tdDet=document.createElement('td');tdDet.textContent=detail;tdDet.className=ok?'ok':'err';
-tr.appendChild(tdId);tr.appendChild(tdSt);tr.appendChild(tdDet);
+var td1=document.createElement('td');td1.textContent=id;
+var td2=document.createElement('td');td2.textContent=ok?'ok':'erro';td2.className=ok?'ok':'err';
+var td3=document.createElement('td');td3.textContent=detail;td3.className=ok?'ok':'err';
+tr.appendChild(td1);tr.appendChild(td2);tr.appendChild(td3);
 resultsTbody.insertBefore(tr,resultsTbody.firstChild);
 }
-function sendOne(id){
-if(!/^\d+$/.test(id)){flash('ID inválido');return Promise.resolve();}
-sendOneBtn.disabled=true;
-return api('POST','/api/reupload',{id:id}).then(function(r){
-if(r.ok&&r.data.newId){addRow(id,true,r.data.newId);}
-else{addRow(id,false,r.data.error||('HTTP '+r.status));}
-}).catch(function(e){addRow(id,false,String(e));}).then(function(){
-sendOneBtn.disabled=false;
-});
+autoBtn.onclick=async function(){
+var raw=autoText.value||'';
+var fileName='atualizado.rbxlx';
+if(placeFile.files.length){
+raw=await placeFile.files[0].text();
+fileName=placeFile.files[0].name.replace(/\.(rbxlx|txt|lua|luau)$/i,'')+'_reuploaded.rbxlx';
 }
-sendOneBtn.onclick=function(){sendOne(assetInput.value.trim());assetInput.value='';assetInput.focus();};
-sendBatchBtn.onclick=function(){
-var ids=batchArea.value.split(/\s+/).map(function(s){return s.trim();}).filter(Boolean);
-if(ids.length===0){flash('Nada para enviar');return;}
-sendBatchBtn.disabled=true;
-var i=0;
-function next(){if(i>=ids.length){sendBatchBtn.disabled=false;return;}sendOne(ids[i++]).then(next);}
-next();
+if(!raw.trim()){statusEl.textContent='Nada para escanear';statusEl.className='badge err';return;}
+autoBtn.disabled=true;
+statusEl.textContent='Escaneando e reuploadando em paralelo...';statusEl.className='badge';
+try{
+var r=await api('/api/batch',{text:raw,onlyAudioAnim:document.getElementById('onlyAA').checked});
+if(!r.ok){statusEl.textContent='Erro HTTP '+r.status;statusEl.className='badge err';autoBtn.disabled=false;return;}
+var d=r.data;
+Object.keys(d.map||{}).forEach(function(k){addRow(k,true,'→ '+d.map[k]);});
+Object.keys(d.skipped||{}).forEach(function(k){addRow(k,false,d.skipped[k]);});
+Object.keys(d.errors||{}).forEach(function(k){addRow(k,false,d.errors[k]);});
+statusEl.textContent='Concluído: '+(d.total||0)+' IDs ('+Object.keys(d.map||{}).length+' enviados)';
+statusEl.className='badge ok';
+if(d.replacedText){
+replacedBlob=new Blob([d.replacedText],{type:'application/xml'});
+downloadBtn.style.display='inline-block';
+downloadBtn.onclick=function(){
+var a=document.createElement('a');
+a.href=URL.createObjectURL(replacedBlob);
+a.download=fileName;
+a.click();
 };
-document.getElementById('clearBatch').onclick=function(){batchArea.value='';};
+autoText.value=d.replacedText;
+}
+}catch(e){statusEl.textContent='Erro: '+e;statusEl.className='badge err';}
+autoBtn.disabled=false;
+};
 function refreshLogs(){
 fetch('/api/logs').then(function(r){return r.json();}).then(function(d){
 if(d.lines&&d.lines.length)logsEl.textContent=d.lines.join('\n');
@@ -578,8 +702,7 @@ if(d.lines&&d.lines.length)logsEl.textContent=d.lines.join('\n');
 }
 setInterval(refreshStatus,3000);
 setInterval(refreshLogs,2000);
-refreshStatus();
-refreshLogs();
+refreshStatus();refreshLogs();
 })();
 </script>
 </body>
