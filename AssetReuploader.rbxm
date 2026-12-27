@@ -1,0 +1,589 @@
+<roblox xmlns:xmime="http://www.w3.org/2005/05/xmlmime" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://www.roblox.com/roblox.xsd" version="4">
+	<External>null</External>
+	<External>nil</External>
+	<Item class="Script" referent="RBXCEE1D2C860624D6980B25C1965F83588">
+		<Properties>
+			<ProtectedString name="Source"><![CDATA[--!strict
+local HttpService = game:GetService("HttpService")
+local ScriptEditorService = game:GetService("ScriptEditorService")
+local ChangeHistoryService = game:GetService("ChangeHistoryService")
+local AssetService = game:GetService("AssetService")
+local Selection = game:GetService("Selection")
+
+local URL = "http://localhost:38073/reupload?id="
+local TOKEN = "vm1vm2vm3"
+
+local SERVICES = {
+	"Workspace", "ReplicatedStorage", "ReplicatedFirst", "ServerStorage",
+	"ServerScriptService", "StarterGui", "StarterPack", "StarterPlayer",
+	"SoundService", "Lighting",
+}
+
+local PROPS = {
+	Animation = { "AnimationId" },
+	Sound = { "SoundId" },
+	MeshPart = { "MeshId", "TextureID" },
+	SpecialMesh = { "MeshId", "TextureId" },
+	Decal = { "Texture" },
+	Texture = { "Texture" },
+	ImageLabel = { "Image" },
+	ImageButton = { "Image" },
+	ParticleEmitter = { "Texture" },
+	Beam = { "Texture" },
+	Trail = { "Texture" },
+	Sky = {
+		"SkyboxBk", "SkyboxDn", "SkyboxFt",
+		"SkyboxLf", "SkyboxRt", "SkyboxUp",
+	},
+}
+
+local function makeColorFn()
+	local ok, theme = pcall(function() return plugin:GetStudioTheme() end)
+	if ok and theme then
+		return function(sc, mod)
+			mod = mod or Enum.StudioStyleGuideModifier.Default
+			local ok2, c = pcall(function() return theme:GetColor(sc, mod) end)
+			if ok2 and typeof(c) == "Color3" then return c end
+			return Color3.fromRGB(43, 43, 43)
+		end
+	end
+	return function() return Color3.fromRGB(43, 43, 43) end
+end
+local color = makeColorFn()
+local ERR_COLOR = Color3.fromRGB(220, 80, 80)
+
+local function idOf(value)
+	if type(value) ~= "string" then return nil end
+	return string.match(value, "^rbxassetid://(%d+)$")
+		or string.match(value, "roblox%.com/asset/%?id=(%d+)")
+end
+
+local function allInstances(onlySelection: boolean)
+	local list = {}
+	if onlySelection then
+		for _, obj in ipairs(Selection:Get()) do
+			if obj:IsA("LuaSourceContainer") then
+				table.insert(list, obj)
+			end
+			for _, d in ipairs(obj:GetDescendants()) do
+				table.insert(list, d)
+			end
+		end
+		return list
+	end
+	for _, name in ipairs(SERVICES) do
+		local ok, descendants = pcall(function()
+			return game:GetService(name):GetDescendants()
+		end)
+		if ok and descendants then
+			for _, inst in ipairs(descendants) do
+				table.insert(list, inst)
+			end
+		end
+	end
+	return list
+end
+
+local function scan(list)
+	local ids = {}
+	for _, inst in ipairs(list) do
+		local props = PROPS[inst.ClassName]
+		if props then
+			for _, prop in ipairs(props) do
+				local ok, value = pcall(function() return inst[prop] end)
+				if ok then
+					local id = idOf(value)
+					if id then ids[id] = true end
+				end
+			end
+		end
+		if inst:IsA("LuaSourceContainer") then
+			local ok, src = pcall(function()
+				return ScriptEditorService:GetEditorSource(inst)
+			end)
+			if ok and type(src) == "string" then
+				for id in string.gmatch(src, "rbxassetid://(%d+)") do ids[id] = true end
+				for id in string.gmatch(src, "roblox%.com/asset/%?id=(%d+)") do ids[id] = true end
+			end
+		elseif inst:IsA("StringValue") then
+			local id = idOf(inst.Value)
+			if id then ids[id] = true end
+		end
+	end
+	return ids
+end
+
+local function send(id)
+	local ok, res = pcall(HttpService.RequestAsync, HttpService, {
+		Url = URL .. id,
+		Method = "POST",
+		Headers = { ["X-Token"] = TOKEN },
+	})
+	if not ok then return nil, tostring(res) end
+	if not res.Success then return nil, res.Body end
+	local ok2, data = pcall(function() return HttpService:JSONDecode(res.Body) end)
+	if not ok2 or type(data) ~= "table" then
+		return nil, "resposta inválida: " .. tostring(res.Body)
+	end
+	if data.error then return nil, tostring(data.error) end
+	if data.newId then return tostring(data.newId), nil end
+	return nil, "resposta sem newId/error: " .. tostring(res.Body)
+end
+
+local function replaceIds(src, map)
+	src = string.gsub(src, "rbxassetid://(%d+)", function(id)
+		local n = map[id]
+		if n then return "rbxassetid://" .. n end
+		return nil
+	end)
+	src = string.gsub(src, "roblox%.com/asset/%?id=(%d+)", function(id)
+		local n = map[id]
+		if n then return "roblox.com/asset/?id=" .. n end
+		return nil
+	end)
+	return src
+end
+
+local function replaceIn(inst, map)
+	local props = PROPS[inst.ClassName]
+	if props then
+		for _, prop in ipairs(props) do
+			local ok, value = pcall(function() return inst[prop] end)
+			if ok then
+				local id = idOf(value)
+				local new = id and map[id]
+				if new then
+					local uri = "rbxassetid://" .. new
+					if inst:IsA("MeshPart") and prop == "MeshId" then
+						local size, texture = inst.Size, inst.TextureID
+						local ok2, part = pcall(function()
+							return AssetService:CreateMeshPartAsync(
+								Content.fromUri(uri),
+								{ CollisionFidelity = inst.CollisionFidelity }
+							)
+						end)
+						if ok2 and part then
+							inst:ApplyMesh(part)
+							inst.Size, inst.TextureID = size, texture
+						end
+					else
+						pcall(function() inst[prop] = uri end)
+					end
+				end
+			end
+		end
+	end
+	if inst:IsA("LuaSourceContainer") then
+		local ok, old = pcall(function()
+			return ScriptEditorService:GetEditorSource(inst)
+		end)
+		if ok and type(old) == "string" then
+			local new = replaceIds(old, map)
+			if new ~= old then
+				pcall(function()
+					ScriptEditorService:UpdateSourceAsync(inst, function(current)
+						return replaceIds(current, map)
+					end)
+				end)
+			end
+		end
+	elseif inst:IsA("StringValue") then
+		local id = idOf(inst.Value)
+		if id and map[id] then inst.Value = "rbxassetid://" .. map[id] end
+	end
+end
+
+local widgetInfo = DockWidgetPluginGuiInfo.new(
+	Enum.InitialDockState.Float,
+	false, false,
+	420, 600,
+	320, 480
+)
+local widget = plugin:CreateDockWidgetPluginGui("ReuploaderWidget_v1", widgetInfo)
+widget.Title = "Asset Reuploader"
+
+local root = Instance.new("Frame")
+root.Size = UDim2.fromScale(1, 1)
+root.BackgroundColor3 = color(Enum.StudioStyleGuideColor.MainBackground)
+root.BorderSizePixel = 0
+root.Parent = widget
+
+local rootLayout = Instance.new("UIListLayout")
+rootLayout.FillDirection = Enum.FillDirection.Vertical
+rootLayout.Padding = UDim.new(0, 8)
+rootLayout.SortOrder = Enum.SortOrder.LayoutOrder
+rootLayout.Parent = root
+
+local rootPad = Instance.new("UIPadding")
+rootPad.PaddingTop = UDim.new(0, 12)
+rootPad.PaddingBottom = UDim.new(0, 12)
+rootPad.PaddingLeft = UDim.new(0, 12)
+rootPad.PaddingRight = UDim.new(0, 12)
+rootPad.Parent = root
+
+local header = Instance.new("TextLabel")
+header.Size = UDim2.new(1, 0, 0, 28)
+header.BackgroundTransparency = 1
+header.Text = "Asset Reuploader"
+header.TextSize = 20
+header.Font = Enum.Font.GothamBold
+header.TextColor3 = color(Enum.StudioStyleGuideColor.MainText)
+header.TextXAlignment = Enum.TextXAlignment.Left
+header.LayoutOrder = 1
+header.Parent = root
+
+local status = Instance.new("TextLabel")
+status.Size = UDim2.new(1, 0, 0, 20)
+status.BackgroundTransparency = 1
+status.Text = "Pronto."
+status.TextSize = 14
+status.Font = Enum.Font.Gotham
+status.TextColor3 = color(Enum.StudioStyleGuideColor.DimmedText)
+status.TextXAlignment = Enum.TextXAlignment.Left
+status.LayoutOrder = 2
+status.Parent = root
+
+local toggles = Instance.new("Frame")
+toggles.Size = UDim2.new(1, 0, 0, 52)
+toggles.BackgroundColor3 = color(Enum.StudioStyleGuideColor.ScriptBackground)
+toggles.BorderSizePixel = 0
+toggles.LayoutOrder = 3
+toggles.Parent = root
+
+local togglesLayout = Instance.new("UIListLayout")
+togglesLayout.FillDirection = Enum.FillDirection.Vertical
+togglesLayout.Padding = UDim.new(0, 4)
+togglesLayout.Parent = toggles
+
+local togglesPad = Instance.new("UIPadding")
+togglesPad.PaddingTop = UDim.new(0, 8)
+togglesPad.PaddingBottom = UDim.new(0, 8)
+togglesPad.PaddingLeft = UDim.new(0, 10)
+togglesPad.PaddingRight = UDim.new(0, 10)
+togglesPad.Parent = toggles
+
+local function makeCheckbox(parent, text, default)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 22)
+	btn.BackgroundTransparency = 1
+	btn.Text = ""
+	btn.AutoButtonColor = false
+	btn.BorderSizePixel = 0
+	btn.LayoutOrder = #parent:GetChildren()
+
+	local box = Instance.new("TextLabel")
+	box.Size = UDim2.fromOffset(20, 20)
+	box.BackgroundColor3 = color(Enum.StudioStyleGuideColor.InputFieldBackground)
+	box.BorderColor3 = color(Enum.StudioStyleGuideColor.Border)
+	box.BorderSizePixel = 1
+	box.Text = default and "✓" or ""
+	box.TextSize = 14
+	box.Font = Enum.Font.GothamBold
+	box.TextColor3 = color(Enum.StudioStyleGuideColor.MainText)
+	box.Parent = btn
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.new(1, -26, 1, 0)
+	label.Position = UDim2.fromOffset(26, 0)
+	label.BackgroundTransparency = 1
+	label.Text = text
+	label.TextSize = 14
+	label.Font = Enum.Font.Gotham
+	label.TextColor3 = color(Enum.StudioStyleGuideColor.MainText)
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.Parent = btn
+
+	local checked = default
+	btn.MouseButton1Click:Connect(function()
+		checked = not checked
+		box.Text = checked and "✓" or ""
+	end)
+
+	btn.Parent = parent
+	return btn, function() return checked end
+end
+
+local _, getScopeChecked = makeCheckbox(toggles, "Varrer apenas a seleção (se houver)", false)
+local _, getConfirmChecked = makeCheckbox(toggles, "Confirmar antes de aplicar substituições", true)
+
+local progressBg = Instance.new("Frame")
+progressBg.Size = UDim2.new(1, 0, 0, 20)
+progressBg.BackgroundColor3 = color(Enum.StudioStyleGuideColor.InputFieldBackground)
+progressBg.BorderColor3 = color(Enum.StudioStyleGuideColor.Border)
+progressBg.BorderSizePixel = 1
+progressBg.LayoutOrder = 4
+progressBg.Parent = root
+
+local progressFill = Instance.new("Frame")
+progressFill.Size = UDim2.new(0, 0, 1, 0)
+progressFill.BackgroundColor3 = color(Enum.StudioStyleGuideColor.Emphasis)
+progressFill.BorderSizePixel = 0
+progressFill.Parent = progressBg
+
+local progressLabel = Instance.new("TextLabel")
+progressLabel.Size = UDim2.fromScale(1, 1)
+progressLabel.BackgroundTransparency = 1
+progressLabel.Text = ""
+progressLabel.TextSize = 12
+progressLabel.Font = Enum.Font.GothamBold
+progressLabel.TextColor3 = color(Enum.StudioStyleGuideColor.MainText)
+progressLabel.ZIndex = 2
+progressLabel.Parent = progressBg
+
+local resultsFrame = Instance.new("ScrollingFrame")
+resultsFrame.Size = UDim2.new(1, 0, 1, -220)
+resultsFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+resultsFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+resultsFrame.ScrollBarThickness = 6
+resultsFrame.BackgroundColor3 = color(Enum.StudioStyleGuideColor.ScriptBackground)
+resultsFrame.BorderSizePixel = 0
+resultsFrame.LayoutOrder = 5
+resultsFrame.Parent = root
+
+local resultsLayout = Instance.new("UIListLayout")
+resultsLayout.FillDirection = Enum.FillDirection.Vertical
+resultsLayout.Padding = UDim.new(0, 2)
+resultsLayout.SortOrder = Enum.SortOrder.LayoutOrder
+resultsLayout.Parent = resultsFrame
+
+local resultsPad = Instance.new("UIPadding")
+resultsPad.PaddingTop = UDim.new(0, 6)
+resultsPad.PaddingBottom = UDim.new(0, 6)
+resultsPad.PaddingLeft = UDim.new(0, 8)
+resultsPad.PaddingRight = UDim.new(0, 8)
+resultsPad.Parent = resultsFrame
+
+local buttonsFrame = Instance.new("Frame")
+buttonsFrame.Size = UDim2.new(1, 0, 0, 32)
+buttonsFrame.BackgroundTransparency = 1
+buttonsFrame.LayoutOrder = 6
+buttonsFrame.Parent = root
+
+local buttonsLayout = Instance.new("UIListLayout")
+buttonsLayout.FillDirection = Enum.FillDirection.Horizontal
+buttonsLayout.Padding = UDim.new(0, 6)
+buttonsLayout.Parent = buttonsFrame
+
+local function makeButton(parent, text, bg, order)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(0, 100, 1, 0)
+	btn.BackgroundColor3 = bg
+	btn.BorderSizePixel = 0
+	btn.Text = text
+	btn.TextSize = 14
+	btn.Font = Enum.Font.GothamBold
+	btn.TextColor3 = Color3.new(1, 1, 1)
+	btn.AutoButtonColor = true
+	btn.LayoutOrder = order
+	btn.Parent = parent
+	return btn
+end
+
+local startBtn = makeButton(buttonsFrame, "Iniciar", color(Enum.StudioStyleGuideColor.Emphasis), 1)
+local cancelBtn = makeButton(buttonsFrame, "Cancelar", color(Enum.StudioStyleGuideColor.Button), 2)
+cancelBtn.Enabled = false
+cancelBtn.AutoButtonColor = false
+local copyBtn = makeButton(buttonsFrame, "Copiar", color(Enum.StudioStyleGuideColor.Button), 3)
+
+local running = false
+local cancelRequested = false
+local pending: {map: {[string]: string}, list: {Instance}, count: number}? = nil
+local reportText = ""
+local resultOrder = 0
+
+local function addResult(text: string, success: boolean)
+	resultOrder += 1
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, 0, 0, 18)
+	lbl.BackgroundTransparency = 1
+	lbl.Text = text
+	lbl.TextSize = 13
+	lbl.Font = Enum.Font.Code
+	lbl.TextColor3 = success and color(Enum.StudioStyleGuideColor.MainText) or ERR_COLOR
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.LayoutOrder = resultOrder
+	lbl.Parent = resultsFrame
+	task.defer(function()
+		resultsFrame.CanvasPosition = Vector2.new(0, resultsFrame.AbsoluteCanvasSize.Y)
+	end)
+end
+
+local function clearResults()
+	resultOrder = 0
+	for _, c in ipairs(resultsFrame:GetChildren()) do
+		if c:IsA("TextLabel") then c:Destroy() end
+	end
+	resultsFrame.CanvasPosition = Vector2.new(0, 0)
+end
+
+local function doReplace(map, list)
+	local recording = ChangeHistoryService:TryBeginRecording("Reupload de assets")
+	for _, inst in ipairs(list) do
+		local ok, err = pcall(replaceIn, inst, map)
+		if not ok then warn("[Reuploader]", inst:GetFullName(), err) end
+	end
+	if recording then
+		ChangeHistoryService:FinishRecording(recording, Enum.FinishRecordingOperation.Commit)
+	end
+end
+
+startBtn.MouseButton1Click:Connect(function()
+	if running then return end
+
+	if pending then
+		local p = pending
+		pending = nil
+		doReplace(p.map, p.list)
+		status.Text = ("Aplicado: %d assets substituídos."):format(p.count)
+		startBtn.Text = "Iniciar"
+		cancelBtn.Enabled = false
+		cancelBtn.AutoButtonColor = false
+		return
+	end
+
+	running = true
+	cancelRequested = false
+	startBtn.Enabled = false
+	startBtn.Text = "Rodando..."
+	cancelBtn.Enabled = true
+	cancelBtn.AutoButtonColor = true
+	clearResults()
+
+	local list = allInstances(getScopeChecked())
+	local ids = scan(list)
+	local sortedIds = {}
+	for id in pairs(ids) do table.insert(sortedIds, id) end
+	table.sort(sortedIds, function(a, b) return tonumber(a) < tonumber(b) end)
+
+	local total = #sortedIds
+	if total == 0 then
+		status.Text = "Nenhum asset encontrado."
+		running = false
+		startBtn.Enabled = true
+		startBtn.Text = "Iniciar"
+		cancelBtn.Enabled = false
+		cancelBtn.AutoButtonColor = false
+		return
+	end
+
+	progressLabel.Text = "0 / " .. total
+	progressFill.Size = UDim2.new(0, 0, 1, 0)
+
+	local map = {}
+	local count = 0
+	local failCount = 0
+	local lines = {}
+	local cancelled = false
+
+	for i, id in ipairs(sortedIds) do
+		if cancelRequested then
+			cancelled = true
+			break
+		end
+		local new, err = send(id)
+		if new then
+			map[id] = new
+			count += 1
+			local line = ("✓ %s -> %s"):format(id, new)
+			table.insert(lines, line)
+			addResult(line, true)
+		else
+			failCount += 1
+			local line = ("✗ %s: %s"):format(id, tostring(err))
+			table.insert(lines, line)
+			addResult(line, false)
+		end
+		progressFill.Size = UDim2.new(i / total, 0, 1, 0)
+		progressLabel.Text = ("%d / %d"):format(i, total)
+		status.Text = ("Enviando %d de %d..."):format(i, total)
+	end
+
+	running = false
+	cancelBtn.Enabled = false
+	cancelBtn.AutoButtonColor = false
+	startBtn.Enabled = true
+
+	reportText = table.concat({
+		("Asset Reuploader — %s"):format(os.date("%Y-%m-%d %H:%M:%S")),
+		("Total IDs: %d | Sucesso: %d | Falhas: %d"):format(total, count, failCount),
+		"",
+		table.concat(lines, "\n"),
+	}, "\n")
+
+	if cancelled then
+		status.Text = ("Cancelado. Enviados: %d."):format(count)
+		startBtn.Text = "Iniciar"
+		return
+	end
+
+	if count == 0 then
+		status.Text = "Nenhum asset pôde ser reenviado."
+		startBtn.Text = "Iniciar"
+		return
+	end
+
+	if getConfirmChecked() then
+		pending = { map = map, list = list, count = count }
+		startBtn.Text = ("Aplicar (%d)"):format(count)
+		cancelBtn.Enabled = true
+		cancelBtn.AutoButtonColor = true
+		status.Text = ("%d assets prontos. Clique 'Aplicar' para substituir."):format(count)
+		return
+	end
+
+	doReplace(map, list)
+	status.Text = ("Pronto: %d assets reenviados."):format(count)
+	startBtn.Text = "Iniciar"
+end)
+
+cancelBtn.MouseButton1Click:Connect(function()
+	if pending then
+		pending = nil
+		startBtn.Text = "Iniciar"
+		status.Text = "Cancelado."
+		cancelBtn.Enabled = false
+		cancelBtn.AutoButtonColor = false
+	elseif running then
+		cancelRequested = true
+		status.Text = "Cancelando..."
+	end
+end)
+
+copyBtn.MouseButton1Click:Connect(function()
+	if reportText == "" then
+		status.Text = "Nada para copiar."
+		return
+	end
+	local ok = pcall(function() setclipboard(reportText) end)
+	if ok then
+		status.Text = ("Relatório copiado (%d chars)."):format(#reportText)
+	else
+		print(reportText)
+		status.Text = "Falha ao copiar; veja Output."
+	end
+end)
+
+local toolbar = plugin:CreateToolbar("Asset Reuploader")
+local openBtn = toolbar:CreateButton("Abrir", "Abre a janela do Reuploader", "")
+openBtn.Click:Connect(function()
+	widget.Enabled = not widget.Enabled
+end)
+
+widget.Enabled = true]]></ProtectedString>
+			<bool name="Disabled">false</bool>
+			<Content name="LinkedSource"><null></null></Content>
+			<token name="RunContext">0</token>
+			<string name="ScriptGuid">{61AD32DF-E17E-40D7-8D9A-AB53AD94D1B3}</string>
+			<BinaryString name="AttributesSerialize"></BinaryString>
+			<SecurityCapabilities name="Capabilities">0</SecurityCapabilities>
+			<bool name="DefinesCapabilities">false</bool>
+			<string name="Name">Script</string>
+			<BinaryString name="SerializedOverrides"></BinaryString>
+			<int64 name="SourceAssetId">-1</int64>
+			<SharedString name="Tags">yuZpQdnvvUBOTYh1jqZ2cA==</SharedString>
+		</Properties>
+	</Item>
+	<SharedStrings>
+		<SharedString md5="yuZpQdnvvUBOTYh1jqZ2cA=="></SharedString>
+	</SharedStrings>
+</roblox>
